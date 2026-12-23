@@ -190,6 +190,8 @@ async fn spawn_gateway(pki: &Pki, opts: GatewayOpts) -> Gateway {
     tokio::spawn(async move {
         loop {
             let Ok((tcp, _)) = listener.accept().await else { return };
+            // Large answers must not depend on how much this platform buffers.
+            let _ = socket2::SockRef::from(&tcp).set_send_buffer_size(4096);
             let (server, rec, cut, opts) = (server.clone(), rec2.clone(), cut2.clone(), opts.clone());
             tokio::spawn(async move {
                 let start =
@@ -283,7 +285,8 @@ async fn serve_gateway_http<S: AsyncRead + AsyncWrite + Unpin>(
         let mut out = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").into_bytes();
         out.extend(xor_ff(&body));
         rec.lock().unwrap().push(ConnRec { head, sni: sni.clone(), frames: vec![body], ..Default::default() });
-        if s.write_all(&out).await.is_err() {
+        // Without the flush, TLS keeps what the socket did not take at once.
+        if s.write_all(&out).await.is_err() || s.flush().await.is_err() {
             return;
         }
         match read_http_head(&mut s).await {
@@ -1096,7 +1099,10 @@ async fn socks5_http_transport_goes_to_the_gateways_own_http_endpoint() {
     t(async {
         let pki = gateway_pki();
         let gw = spawn_gateway(&pki, GatewayOpts::default()).await;
-        let proxy = start_proxy(settings(Some(&gw)), tls_for(&pki)).await;
+        // Small socket buffers: large messages do not fit in one go, on any platform.
+        let mut cfg = settings(Some(&gw));
+        cfg.buffer_size = 4096;
+        let proxy = start_proxy(cfg, tls_for(&pki)).await;
 
         let mut s = socks_connect(proxy.socks, Ipv4Addr::new(149, 154, 167, 51), 80).await;
         // Keep-alive: several requests on one connection, one of them larger than any buffer.
