@@ -217,6 +217,9 @@ async fn serve_gateway<S: AsyncRead + AsyncWrite + Unpin>(
     idle_close: Option<Duration>,
 ) {
     let Some((head, mut buf)) = read_http_head(&mut s).await else { return };
+    if head.starts_with("POST ") {
+        return serve_gateway_http(s, rec, sni, head, buf).await;
+    }
     if s.write_all(SWITCH).await.is_err() {
         return;
     }
@@ -251,6 +254,41 @@ async fn serve_gateway<S: AsyncRead + AsyncWrite + Unpin>(
                     return;
                 }
             }
+        }
+    }
+}
+
+/// The gateway's HTTP transport: one `ConnRec` per request, keep-alive, and every
+/// body answered with its complement.
+async fn serve_gateway_http<S: AsyncRead + AsyncWrite + Unpin>(
+    mut s: S,
+    rec: Rec,
+    sni: Option<String>,
+    mut head: String,
+    mut body: Vec<u8>,
+) {
+    loop {
+        let len: usize = head
+            .lines()
+            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+            .expect("a request with a Content-Length");
+        while body.len() < len {
+            let mut tmp = [0u8; 2048];
+            match s.read(&mut tmp).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => body.extend_from_slice(&tmp[..n]),
+            }
+        }
+        assert_eq!(body.len(), len, "the client waits for each answer, so nothing may follow the body");
+        let mut out = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").into_bytes();
+        out.extend(xor_ff(&body));
+        rec.lock().unwrap().push(ConnRec { head, sni: sni.clone(), frames: vec![body], ..Default::default() });
+        if s.write_all(&out).await.is_err() {
+            return;
+        }
+        match read_http_head(&mut s).await {
+            Some(next) => (head, body) = next,
+            None => return,
         }
     }
 }
@@ -499,6 +537,13 @@ impl MtClient {
     }
 }
 
+/// The client→server cipher of a plain obfuscated2 init, positioned at its first byte
+/// (decrypts the init itself, so its DC index can be read).
+fn upstream_ciphers_from_start(init: &[u8; 64]) -> Aes256Ctr {
+    use cipher::KeyIvInit;
+    Aes256Ctr::new_from_slices(&init[8..40], &init[40..56]).unwrap()
+}
+
 /// Three abridged-transport packets (one long-form) and their concatenation.
 fn abridged_packets() -> (Vec<Vec<u8>>, Vec<u8>) {
     let p1 = [vec![3u8], vec![1u8; 12]].concat();
@@ -547,19 +592,23 @@ async fn mtproto_direct_ws_splits_packets_and_reencrypts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn mtproto_fresh_keys_towards_telegram_and_media_host() {
+async fn mtproto_fresh_keys_towards_telegram_and_plain_host_for_media() {
     t(async {
         let pki = gateway_pki();
         let gw = spawn_gateway(&pki, GatewayOpts::default()).await;
         let proxy = start_proxy(settings(Some(&gw)), tls_for(&pki)).await;
 
-        // A media connection (negative DC index) uses the "-1" host.
+        // A media connection (negative DC index) uses the plain host too: "kws2-1" never
+        // finishes creating a permanent auth key.
         let mut c = MtClient::connect(proxy.mtproto, PROTO_INTERMEDIATE, -2).await;
         let pkt = [8u32.to_le_bytes().to_vec(), vec![9u8; 8]].concat();
         c.send(&pkt).await;
         assert_eq!(c.recv_exact(pkt.len()).await, xor_ff(&pkt));
         let rec = gw.rec.lock().unwrap().clone();
-        assert_eq!(rec[0].sni.as_deref(), Some("kws2-1.web.telegram.org"));
+        assert_eq!(rec[0].sni.as_deref(), Some("kws2.web.telegram.org"));
+        let mut tail = rec[0].init.unwrap();
+        upstream_ciphers_from_start(&tail).apply_keystream(&mut tail);
+        assert_eq!(i16::from_le_bytes([tail[60], tail[61]]), -2, "the init still says it is a media session");
         assert_eq!(rec[0].frames, vec![pkt]);
 
         // The init forwarded to Telegram is NOT the client's: keys are fresh each time.
@@ -987,6 +1036,117 @@ async fn socks5_direct_ws_is_transparent_and_split() {
         assert_eq!(rec[0].init, Some(init), "the client's own init goes through verbatim");
         assert_eq!(rec[0].frames, packets, "and its packets are re-framed one per message");
         assert_eq!(rec[0].sni.as_deref(), Some("kws2.web.telegram.org"));
+    })
+    .await;
+}
+
+/// Android leaves random bytes where the DC index goes. Two thirds of them look like a
+/// *test* DC (>= 10000), which must not send a production session to the test gateway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn socks5_random_dc_index_is_replaced_by_the_dc_of_the_address() {
+    t(async {
+        let pki = gateway_pki();
+        let gw = spawn_gateway(&pki, GatewayOpts::default()).await;
+        let proxy = start_proxy(settings(Some(&gw)), tls_for(&pki)).await;
+
+        for (n, (garbage, ip, dc)) in [
+            (12345i16, [149, 154, 167, 51], 2i16),
+            (-23456, [149, 154, 167, 51], 2),
+            (777, [149, 154, 167, 51], 2),
+            // Media-only addresses of the same DC.
+            (12345, [149, 154, 167, 222], -2),
+            (12345, [149, 154, 167, 35], -2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let init = generate_relay_init(PROTO_ABRIDGED, garbage);
+            let (mut enc, _) = upstream_ciphers(&init);
+            let mut s = socks_connect(proxy.socks, Ipv4Addr::from(ip), 443).await;
+            s.write_all(&init).await.unwrap();
+            let mut d = vec![1u8, 7, 7, 7, 7];
+            enc.apply_keystream(&mut d);
+            s.write_all(&d).await.unwrap();
+            let mut reply = [0u8; 5];
+            tokio::time::timeout(STEP, s.read_exact(&mut reply)).await.unwrap().unwrap();
+
+            let rec = gw.rec.lock().unwrap()[n].clone();
+            assert!(rec.head.starts_with("GET /apiws HTTP/1.1\r\n"), "{garbage}: {}", rec.head);
+            let mut seen = rec.init.unwrap();
+            upstream_ciphers_from_start(&seen).apply_keystream(&mut seen);
+            assert_eq!(i16::from_le_bytes([seen[60], seen[61]]), dc, "{garbage} at {ip:?}");
+        }
+    })
+    .await;
+}
+
+fn api_post(body: &[u8]) -> Vec<u8> {
+    let mut r = format!(
+        "POST /api HTTP/1.1\r\nHost: 149.154.167.51\r\nContent-Type: application/x-www-form-urlencoded\r\n\
+         Content-Length: {}\r\nConnection: Keep-Alive\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    r.extend_from_slice(body);
+    r
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn socks5_http_transport_goes_to_the_gateways_own_http_endpoint() {
+    t(async {
+        let pki = gateway_pki();
+        let gw = spawn_gateway(&pki, GatewayOpts::default()).await;
+        let proxy = start_proxy(settings(Some(&gw)), tls_for(&pki)).await;
+
+        let mut s = socks_connect(proxy.socks, Ipv4Addr::new(149, 154, 167, 51), 80).await;
+        // Keep-alive: several requests on one connection, one of them larger than any buffer.
+        let bodies = [vec![1u8; 40], vec![2u8; 300_000], vec![3u8; 8]];
+        for body in &bodies {
+            s.write_all(&api_post(body)).await.unwrap();
+            let want =
+                [format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes(), xor_ff(body)]
+                    .concat();
+            let mut got = vec![0u8; want.len()];
+            tokio::time::timeout(STEP, s.read_exact(&mut got)).await.unwrap().unwrap();
+            assert!(got == want, "answers come back untouched");
+        }
+
+        let rec = gw.rec.lock().unwrap().clone();
+        assert_eq!(rec.len(), 3);
+        for (r, body) in rec.iter().zip(&bodies) {
+            assert_eq!(r.sni.as_deref(), Some("venus.web.telegram.org"));
+            assert!(r.head.starts_with("POST /apiw1 HTTP/1.1\r\n"), "{}", r.head);
+            assert_eq!(r.head.matches("Host: ").count(), 1, "{}", r.head);
+            assert!(r.head.contains("Host: venus.web.telegram.org\r\n"), "{}", r.head);
+            assert!(r.frames[0] == *body);
+        }
+        assert_eq!(proxy.stats.http.load(std::sync::atomic::Ordering::Relaxed), 1);
+    })
+    .await;
+}
+
+/// Without a gateway for the DC — and for ordinary web requests to Telegram's
+/// addresses — HTTP goes to the original address, byte for byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn socks5_http_without_a_gateway_is_passed_through_verbatim() {
+    t(async {
+        let echo = spawn_echo().await;
+        let (up_addr, seen) = spawn_socks_upstream(echo).await;
+        let mut cfg = settings(None);
+        cfg.upstream_socks5 = Some(Arc::new(up_addr.to_string().parse().unwrap()));
+        let proxy = start_proxy(cfg, tls_for(&gateway_pki())).await;
+
+        let web = b"GET / HTTP/1.1\r\nHost: telegram.org\r\nUser-Agent: test\r\nAccept: */*\r\n\r\n".to_vec();
+        for (n, (ip, req)) in
+            [([149, 154, 175, 50], api_post(b"12345678")), ([149, 154, 167, 99], web)].into_iter().enumerate()
+        {
+            let mut s = socks_connect(proxy.socks, Ipv4Addr::from(ip), 80).await;
+            s.write_all(&req).await.unwrap();
+            let mut back = vec![0u8; req.len()];
+            tokio::time::timeout(STEP, s.read_exact(&mut back)).await.unwrap().unwrap();
+            assert_eq!(back, req);
+            assert_eq!(seen.lock().unwrap()[n], (Ipv4Addr::from(ip).to_string(), 80));
+        }
     })
     .await;
 }

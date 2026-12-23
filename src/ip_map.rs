@@ -55,40 +55,64 @@ pub fn is_known_dc(dc: u16) -> bool {
     (1..=5).contains(&dc) || dc == 203
 }
 
-/// Known Telegram DC server IPs mapped to (dc_id, is_media)
+/// Known Telegram DC server IPs mapped to (dc_id, is_media).
+///
+/// Checked in December 2026 by creating an auth key at each address: a DC refuses
+/// (error -444) an index that is not its own, and media-only addresses refuse the
+/// positive one. Exceptions, kept from tg-ws-proxy: `149.154.167.220` is the web
+/// gateway; `149.154.175.101`, `149.154.175.102` and `149.154.167.118` did not answer.
 pub fn dc_from_ip(ip: Ipv4Addr) -> Option<(u16, bool)> {
     let s = ip.to_string();
     Some(match s.as_str() {
         // DC1
-        "149.154.175.50" | "149.154.175.51" | "149.154.175.53" | "149.154.175.54" => (1, false),
-        "149.154.175.52" => (1, true),
+        "149.154.175.50" | "149.154.175.51" | "149.154.175.53" | "149.154.175.54" | "149.154.175.55"
+        | "149.154.175.57" | "149.154.175.59" => (1, false),
+        "149.154.175.52" | "149.154.175.211" => (1, true),
         // DC2
         "149.154.167.41" | "149.154.167.50" | "149.154.167.51" | "149.154.167.220" | "95.161.76.100" => (2, false),
-        "149.154.167.151" | "149.154.167.222" | "149.154.167.223" | "149.154.162.123" => (2, true),
+        "149.154.167.35" | "149.154.167.151" | "149.154.167.222" | "149.154.167.223" | "149.154.162.123"
+        | "149.154.166.121" => (2, true),
         // DC3
         "149.154.175.100" | "149.154.175.101" => (3, false),
         "149.154.175.102" => (3, true),
         // DC4
         "149.154.167.91" | "149.154.167.92" => (4, false),
-        "149.154.164.250" | "149.154.166.120" | "149.154.166.121" | "149.154.167.118" | "149.154.165.111" => (4, true),
+        "149.154.164.250" | "149.154.165.111" | "149.154.165.120" | "149.154.166.120" | "149.154.167.43"
+        | "149.154.167.118" | "149.154.167.255" => (4, true),
         // DC5
-        "91.108.56.100" | "91.108.56.101" | "91.108.56.116" | "91.108.56.126" | "149.154.171.5" => (5, false),
-        "91.108.56.102" | "91.108.56.128" | "91.108.56.151" => (5, true),
+        "91.108.56.100" | "91.108.56.101" | "91.108.56.116" | "91.108.56.126" | "91.108.56.137" | "91.108.56.173"
+        | "149.154.171.5" => (5, false),
+        "91.108.56.102" | "91.108.56.123" | "91.108.56.128" | "91.108.56.151" | "91.108.56.192" | "149.154.171.255" => {
+            (5, true)
+        }
         // DC203
         "91.105.192.100" => (203, false),
         _ => return None,
     })
 }
 
-/// WebSocket host candidates for a DC, ordered by preference.
-/// Media connections prefer the `-1` variant. DC203 is served by the DC2 hosts.
-pub fn ws_domains(dc: u16, is_media: bool) -> [String; 2] {
+/// WebSocket host candidates for a DC, ordered by preference. DC203 is served by the
+/// DC2 hosts.
+///
+/// The plain host comes first for media connections too. `-1` is the media-only
+/// gateway, but it never finishes creating a *permanent* auth key (it goes silent
+/// instead of sending `dh_gen_ok`), so clients without PFS would hang there; the
+/// plain host serves both kinds of connection and both kinds of key.
+pub fn ws_domains(dc: u16) -> [String; 2] {
     let dc = if dc == 203 { 2 } else { dc };
-    if is_media {
-        [format!("kws{}-1.web.telegram.org", dc), format!("kws{}.web.telegram.org", dc)]
-    } else {
-        [format!("kws{}.web.telegram.org", dc), format!("kws{}-1.web.telegram.org", dc)]
-    }
+    [format!("kws{}.web.telegram.org", dc), format!("kws{}-1.web.telegram.org", dc)]
+}
+
+/// Host serving Telegram's HTTP transport for a DC on the same web gateway.
+pub fn http_domain(dc: u16) -> Option<&'static str> {
+    Some(match dc {
+        1 => "pluto.web.telegram.org",
+        2 => "venus.web.telegram.org",
+        3 => "aurora.web.telegram.org",
+        4 => "vesta.web.telegram.org",
+        5 => "flora.web.telegram.org",
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -108,6 +132,15 @@ mod tests {
     fn dc_tables() {
         assert_eq!(dc_from_ip(Ipv4Addr::new(149, 154, 167, 220)), Some((2, false)));
         assert_eq!(dc_from_ip(Ipv4Addr::new(91, 105, 192, 100)), Some((203, false)));
+        // Media-only addresses.
+        assert_eq!(dc_from_ip(Ipv4Addr::new(149, 154, 167, 35)), Some((2, true)));
+        assert_eq!(dc_from_ip(Ipv4Addr::new(149, 154, 167, 43)), Some((4, true)));
+        assert_eq!(dc_from_ip(Ipv4Addr::new(149, 154, 167, 255)), Some((4, true)));
+        assert_eq!(dc_from_ip(Ipv4Addr::new(149, 154, 175, 211)), Some((1, true)));
+        assert_eq!(dc_from_ip(Ipv4Addr::new(149, 154, 171, 255)), Some((5, true)));
+        assert_eq!(dc_from_ip(Ipv4Addr::new(149, 154, 166, 121)), Some((2, true)));
+        // telegram.org itself and the web gateway, not a datacenter.
+        assert_eq!(dc_from_ip(Ipv4Addr::new(149, 154, 167, 99)), None);
         assert_eq!(dc_default_ip(2, false), Some(Ipv4Addr::new(149, 154, 167, 51)));
         assert_eq!(dc_default_ip(2, true), Some(Ipv4Addr::new(149, 154, 167, 40)));
         assert_eq!(dc_default_ip(5, true), None);
@@ -116,8 +149,9 @@ mod tests {
 
     #[test]
     fn ws_domain_order() {
-        assert_eq!(ws_domains(2, false)[0], "kws2.web.telegram.org");
-        assert_eq!(ws_domains(2, true)[0], "kws2-1.web.telegram.org");
-        assert_eq!(ws_domains(203, false)[0], "kws2.web.telegram.org");
+        assert_eq!(ws_domains(2), ["kws2.web.telegram.org", "kws2-1.web.telegram.org"]);
+        assert_eq!(ws_domains(203)[0], "kws2.web.telegram.org");
+        assert_eq!(http_domain(4), Some("vesta.web.telegram.org"));
+        assert_eq!(http_domain(203), None);
     }
 }

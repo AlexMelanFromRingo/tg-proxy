@@ -328,21 +328,30 @@ pub async fn connect(tls: &TlsConfigs, o: &ConnectOpts) -> Result<WsConn, WsErro
     timeout(o.timeout, connect_inner(tls, o)).await.map_err(|_| WsError::Timeout)?
 }
 
+/// Connect and, if `o.secure`, wrap in TLS; nothing is sent over the stream yet.
+/// `o.timeout` bounds the whole sequence.
+pub async fn connect_stream(tls: &TlsConfigs, o: &ConnectOpts) -> Result<BoxIo, WsError> {
+    timeout(o.timeout, open_stream(tls, o)).await.map_err(|_| WsError::Timeout)?
+}
+
 async fn connect_inner(tls: &TlsConfigs, o: &ConnectOpts) -> Result<WsConn, WsError> {
+    let mut io = open_stream(tls, o).await?;
+    let leftover = handshake(&mut io, &o.host, &o.path).await?;
+    Ok(WsConn::from_io(io, leftover))
+}
+
+async fn open_stream(tls: &TlsConfigs, o: &ConnectOpts) -> Result<BoxIo, WsError> {
     let tcp = crate::upstream::connect(&o.target, o.upstream.as_deref()).await?;
     tune_socket(&tcp, o.buf_size);
 
-    let mut io: BoxIo = if o.secure {
+    Ok(if o.secure {
         let cfg = if o.fronted { &tls.fronted } else { &tls.normal };
         let sni = o.sni.as_deref().unwrap_or(&o.host);
         let name = ServerName::try_from(sni.to_owned()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         Box::new(TlsConnector::from(cfg.clone()).connect(name, tcp).await?)
     } else {
         Box::new(tcp)
-    };
-
-    let leftover = handshake(&mut io, &o.host, &o.path).await?;
-    Ok(WsConn::from_io(io, leftover))
+    })
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {

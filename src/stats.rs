@@ -25,7 +25,8 @@ pub struct Stats {
     pub cf_pool_misses: AtomicU64,
     /// SOCKS5 connections to non-Telegram hosts.
     pub passthrough: AtomicU64,
-    pub http_rejected: AtomicU64,
+    /// Connections using Telegram's HTTP transport.
+    pub http: AtomicU64,
 }
 
 impl Stats {
@@ -50,7 +51,7 @@ impl Stats {
             }
         };
         format!(
-            "total={} active={} ws={} front={} cf_worker={} cf_proxy={} tcp_fb={} bad={} masked={} err={} pool={} cf_pool={} up={} down={}",
+            "total={} active={} ws={} front={} cf_worker={} cf_proxy={} tcp_fb={} bad={} masked={} http={} err={} pool={} cf_pool={} up={} down={}",
             self.total.load(Relaxed),
             self.active.load(Relaxed),
             self.ws.load(Relaxed),
@@ -60,6 +61,7 @@ impl Stats {
             self.tcp_fallback.load(Relaxed),
             self.bad.load(Relaxed),
             self.masked.load(Relaxed),
+            self.http.load(Relaxed),
             self.ws_errors.load(Relaxed),
             ratio(&self.pool_hits, &self.pool_misses),
             ratio(&self.cf_pool_hits, &self.cf_pool_misses),

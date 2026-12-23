@@ -45,7 +45,7 @@ It tunnels Telegram through routes that censors rarely block, and tells you whic
 
 ```
   ╭───────────────────────────────────────────────────────╮
-  │  tg-proxy v1.2.0                                      │
+  │  tg-proxy v1.3.0                                      │
   │  Telegram over WebSocket · SNI fronting · Cloudflare  │
   ╰───────────────────────────────────────────────────────╯
 
@@ -252,15 +252,15 @@ cargo test                     # unit + end‑to‑end tests against local mocks
 cargo test --test e2e -- --ignored live      # also talk to the real Telegram
 ```
 
-The end‑to‑end tests start the real proxy against mock Telegram infrastructure (TLS gateway, datacenter, Worker, SOCKS5 upstream) and cover re‑encryption, packet framing, fronting, certificate pinning, Fake TLS probes and replays, fallback order and pool health.
+The end‑to‑end tests start the real proxy against mock Telegram infrastructure (TLS gateway, datacenter, Worker, SOCKS5 upstream) and cover re‑encryption, packet framing, fronting, certificate pinning, Fake TLS probes and replays, the HTTP transport, fallback order and pool health.
 
 ## Credits and what changed
 
-`tg-proxy` is a Rust implementation of the approach pioneered by [**Flowseal/tg-ws-proxy**](https://github.com/Flowseal/tg-ws-proxy) (MIT), itself inspired by [Nekogram's WSProxy](https://github.com/Nekogram/WSProxy). Thanks to both.
+`tg-proxy` is a Rust implementation of the approach pioneered by [**Flowseal/tg-ws-proxy**](https://github.com/Flowseal/tg-ws-proxy) (MIT), itself inspired by [Nekogram's WSProxy](https://github.com/Nekogram/WSProxy). Thanks to both, and to [nepogromik](https://github.com/nepogromik/tg-proxy) for the media and Android fixes in 1.3.0.
 
 Ported: MTProto proxy mode with re‑encryption, Fake TLS with masking, PROXY protocol, direct WebSocket with pooling and SNI fronting, Cloudflare Worker and Cloudflare‑domain routes with the community pool, test datacenters, DC203, log rotation, domain masking in logs. Not ported: the Windows/macOS tray GUI, autostart and the update checker — this is a command‑line tool.
 
-Beyond the original: `--check`; `--upstream-socks5`; fronting verified against `web.telegram.org` instead of accepting any certificate; Fake TLS replay protection; a Worker restricted to Telegram; a persistent secret; parallel probing of Cloudflare domains instead of one at a time; WebSocket frames parsed from a buffer (pings are answered immediately, partial reads never lose data); environment variables for every key option.
+Beyond the original: `--check`; `--upstream-socks5`; fronting verified against `web.telegram.org` instead of accepting any certificate; Fake TLS replay protection; a Worker restricted to Telegram; a persistent secret; Telegram Desktop's HTTP transport in SOCKS5 mode; parallel probing of Cloudflare domains instead of one at a time; WebSocket frames parsed from a buffer (pings are answered immediately, partial reads never lose data); environment variables for every key option.
 
 ## Support the project
 

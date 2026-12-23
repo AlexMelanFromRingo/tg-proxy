@@ -5,6 +5,7 @@
 //! connections are health-checked before use and rotated while idle.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -17,7 +18,7 @@ use tracing::{debug, info};
 use crate::config::Settings;
 use crate::ip_map::{ws_domains, DC_DEFAULT_IPS};
 use crate::stats::Stats;
-use crate::websocket::{connect, ConnectOpts, Target, TlsConfigs, WsConn, WsError};
+use crate::websocket::{connect, connect_stream, BoxIo, ConnectOpts, Target, TlsConfigs, WsConn, WsError};
 
 /// `(dc, is_media)`
 pub type PoolKey = (u16, bool);
@@ -73,7 +74,7 @@ pub async fn connect_named(
 
 // ── Direct connector (normal SNI, with adaptive fronting) ─────────────────────
 
-/// Connects to Telegram's WS gateway. If the plain connection is cut or times
+/// Connects to Telegram's web gateway. If the plain connection is cut or times
 /// out, retries with an innocuous SNI ("fronting") and remembers which mode
 /// works so later connections go straight to it.
 pub struct DirectConnector {
@@ -92,14 +93,7 @@ impl DirectConnector {
         self.prefer_fronting.load(Relaxed)
     }
 
-    async fn attempt(
-        &self,
-        ip: Ipv4Addr,
-        domain: &str,
-        path: &str,
-        fronted: bool,
-        timeout: Duration,
-    ) -> Result<WsConn, WsError> {
+    fn options(&self, ip: Ipv4Addr, domain: &str, path: &str, fronted: bool, timeout: Duration) -> ConnectOpts {
         let addr = SocketAddr::new(ip.into(), self.cfg.gateway_port);
         let mut o = ConnectOpts::new(Target::Addr(addr), domain, path, timeout);
         o.buf_size = self.cfg.buffer_size;
@@ -108,41 +102,58 @@ impl DirectConnector {
             o.sni = Some(self.cfg.fronting_sni.clone());
             o.fronted = true;
         }
-        connect(&self.tls, &o).await
+        o
     }
 
+    /// A WebSocket on `domain`.
     pub async fn connect(&self, ip: Ipv4Addr, domain: &str, path: &str, timeout: Duration) -> Result<WsConn, WsError> {
+        self.adaptive(|fronted| {
+            let (tls, o) = (self.tls.clone(), self.options(ip, domain, path, fronted, timeout));
+            async move { connect(&tls, &o).await }
+        })
+        .await
+    }
+
+    /// A bare TLS stream, for plain HTTP requests to `domain`.
+    pub async fn connect_tls(&self, ip: Ipv4Addr, domain: &str, timeout: Duration) -> Result<BoxIo, WsError> {
+        self.adaptive(|fronted| {
+            let (tls, o) = (self.tls.clone(), self.options(ip, domain, "", fronted, timeout));
+            async move { connect_stream(&tls, &o).await }
+        })
+        .await
+    }
+
+    /// Run `attempt(fronted)` in the mode that worked last, then in the other one.
+    async fn adaptive<T, Fut>(&self, attempt: impl Fn(bool) -> Fut) -> Result<T, WsError>
+    where
+        Fut: Future<Output = Result<T, WsError>>,
+    {
         let can_front = !self.cfg.fronting_sni.is_empty();
         let prefer = can_front && self.prefer_fronting.load(Relaxed);
 
         if prefer {
-            if let Ok(c) = self.attempt(ip, domain, path, true, timeout).await {
+            if let Ok(c) = attempt(true).await {
                 self.stats.fronting.fetch_add(1, Relaxed);
                 return Ok(c);
             }
         }
-        match self.attempt(ip, domain, path, false, timeout).await {
+        match attempt(false).await {
             Ok(c) => {
                 if can_front {
                     self.prefer_fronting.store(false, Relaxed);
                 }
                 Ok(c)
             }
-            Err(e) if can_front && !prefer && (e.is_timeout() || e.is_reset()) => {
-                match self.attempt(ip, domain, path, true, timeout).await {
-                    Ok(c) => {
-                        if !self.prefer_fronting.swap(true, Relaxed) {
-                            info!(
-                                "Plain connection to the gateway fails ({}), but SNI fronting works: preferring it",
-                                e
-                            );
-                        }
-                        self.stats.fronting.fetch_add(1, Relaxed);
-                        Ok(c)
+            Err(e) if can_front && !prefer && (e.is_timeout() || e.is_reset()) => match attempt(true).await {
+                Ok(c) => {
+                    if !self.prefer_fronting.swap(true, Relaxed) {
+                        info!("Plain connection to the gateway fails ({}), but SNI fronting works: preferring it", e);
                     }
-                    Err(_) => Err(e),
+                    self.stats.fronting.fetch_add(1, Relaxed);
+                    Ok(c)
                 }
-            }
+                Err(_) => Err(e),
+            },
             Err(e) => Err(e),
         }
     }
@@ -270,7 +281,7 @@ impl WsPool {
     }
 
     async fn connect_one(&self, key: PoolKey, ip: Ipv4Addr) -> Option<WsConn> {
-        for domain in ws_domains(key.0, key.1) {
+        for domain in ws_domains(key.0) {
             match self.connector.connect(ip, &domain, WS_PATH, POOL_CONNECT_TIMEOUT).await {
                 Ok(c) => return Some(c),
                 Err(e) if e.is_redirect() => continue,
