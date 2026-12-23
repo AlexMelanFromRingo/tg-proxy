@@ -5,7 +5,8 @@
 //! * front-ends — [`mtproxy`] (MTProto proxy, optional fake TLS) and [`socks5`];
 //! * [`route`] — picks how to reach the datacenter (direct WS, SNI fronting,
 //!   Cloudflare Worker, Cloudflare domains, raw TCP) and remembers failures;
-//! * [`bridge`] — pumps bytes, re-encrypting with [`crypto`] where needed.
+//! * [`bridge`] — pumps bytes, re-encrypting with [`crypto`] where needed
+//!   (or redirecting HTTP requests with [`http_transport`]).
 
 pub mod app;
 pub mod balancer;
@@ -15,6 +16,7 @@ pub mod client;
 pub mod config;
 pub mod crypto;
 pub mod fake_tls;
+pub mod http_transport;
 pub mod ip_map;
 pub mod logging;
 pub mod mtproxy;

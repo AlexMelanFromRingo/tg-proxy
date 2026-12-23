@@ -16,11 +16,12 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
-use crate::bridge::{bridge_tcp, bridge_ws, SessionInfo, Splitting, UpPath};
+use crate::bridge::{bridge_http, bridge_tcp, bridge_ws, SessionInfo, Splitting, UpPath};
 use crate::client::{ClientReader, ClientWriter};
 use crate::crypto::{normalize_dc, patch_dc, peek_client_init, stream_decryptor, MsgSplitter, HANDSHAKE_LEN};
+use crate::http_transport::{is_api_request, is_http, HttpRewriter};
 use crate::ip_map::{dc_from_ip, is_known_dc, is_telegram_ip};
-use crate::route::{DcKey, Request, Route, Router};
+use crate::route::{DcKey, HttpRoute, Request, Route, Router};
 use crate::websocket::{tune_socket, Target};
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -65,10 +66,6 @@ fn is_forbidden_target(ip: Option<Ipv4Addr>, host: &str) -> bool {
     ip.is_some_and(|ip| {
         ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast()
     })
-}
-
-fn is_http_header(data: &[u8]) -> bool {
-    [&b"POST "[..], b"GET ", b"HEAD ", b"OPTIONS "].iter().any(|p| data.starts_with(p))
 }
 
 async fn step<T>(fut: impl std::future::Future<Output = io::Result<T>>) -> io::Result<T> {
@@ -172,27 +169,35 @@ async fn handle(sock: TcpStream, label: String, router: Arc<Router>) -> io::Resu
         debug!("[{}] client disconnected or timed out before its init packet", label);
         return Ok(());
     }
-    if is_http_header(&init) {
-        router.stats.http_rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        debug!("[{}] HTTP transport rejected (use TCP transport)", label);
-        return Ok(());
-    }
 
     let dst = (tg_ip, port);
+    if is_api_request(&init) {
+        if let Some((dc, media)) = dc_from_ip(tg_ip) {
+            let req = Request { dc, media, test: router.cfg.force_test_dc, label: &label, orig_dst: Some(dst) };
+            return handle_http(rd, wr, &init, req, &router).await;
+        }
+    }
     let resolved = peek_client_init(&init).and_then(|hs| {
         let (dc, media, test) = normalize_dc(hs.dc_raw, router.cfg.force_test_dc);
         if is_known_dc(dc) {
             return Some((hs.proto, dc, media, test, init.to_vec()));
         }
-        // The init names no usable DC: derive it from the destination IP instead.
+        // The init names no usable DC: derive it from the destination IP instead. The
+        // index is then garbage as a whole (Android fills it with random bytes), so it
+        // says nothing about the test environment either: those are production addresses.
         dc_from_ip(tg_ip).map(|(dc, media)| {
             let mut patched = init.to_vec();
             patch_dc(&mut patched, dc, media);
-            (hs.proto, dc, media, test, patched)
+            (hs.proto, dc, media, router.cfg.force_test_dc, patched)
         })
     });
     let Some((proto, dc, media, test, init_bytes)) = resolved else {
-        warn!("[{}] cannot determine the DC for {} -> plain TCP", label, host);
+        if is_http(&init) || init.starts_with(&[0x16, 0x03]) {
+            // Telegram's websites and web gateway live in the same address ranges.
+            debug!("[{}] HTTP or TLS to {} -> plain TCP", label, host);
+        } else {
+            warn!("[{}] cannot determine the DC for {} -> plain TCP", label, host);
+        }
         let target = Target::Addr(SocketAddr::new(tg_ip.into(), port));
         if let Ok(Ok(mut remote)) = timeout(STEP_TIMEOUT, crate::upstream::connect(&target, upstream.as_deref())).await
         {
@@ -232,6 +237,37 @@ async fn handle(sock: TcpStream, label: String, router: Arc<Router>) -> io::Resu
             }
             bridge_tcp(creader, cwriter, remote, UpPath::Verbatim, None, session).await;
         }
+    }
+    Ok(())
+}
+
+/// Telegram Desktop's HTTP transport; `init` holds the first bytes of its first request.
+async fn handle_http(
+    rd: OwnedReadHalf,
+    wr: OwnedWriteHalf,
+    init: &[u8],
+    req: Request<'_>,
+    router: &Arc<Router>,
+) -> io::Result<()> {
+    router.stats.http.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let session = SessionInfo {
+        label: req.label.to_string(),
+        tag: DcKey { dc: req.dc, media: req.media, test: req.test }.to_string(),
+        stats: router.stats.clone(),
+        idle_timeout: router.cfg.idle_timeout,
+    };
+    let (creader, cwriter) = (ClientReader::Plain(rd), ClientWriter::Plain(wr));
+    match router.connect_http(&req).await {
+        Some(HttpRoute::Gateway { mut io, host }) => {
+            let mut rewriter = HttpRewriter::new(host);
+            io.write_all(&rewriter.push(init)?).await?;
+            bridge_http(creader, cwriter, io, rewriter, session).await;
+        }
+        Some(HttpRoute::Tcp(mut remote)) => {
+            remote.write_all(init).await?;
+            bridge_tcp(creader, cwriter, remote, UpPath::Verbatim, None, session).await;
+        }
+        None => {}
     }
     Ok(())
 }

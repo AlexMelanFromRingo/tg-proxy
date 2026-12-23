@@ -183,7 +183,7 @@ impl Kind {
         let dc = DcKey { dc: self.dc(), media: false, test: false };
         match self {
             Kind::Direct { dc: d, fronted: false, .. } => {
-                format!("{dc:<4} plain SNI ({})", ws_domains(*d, false)[0])
+                format!("{dc:<4} plain SNI ({})", ws_domains(*d)[0])
             }
             Kind::Direct { fronted: true, .. } => format!("{dc:<4} SNI fronting ({})", cfg.fronting_sni),
             Kind::Worker { domain, .. } => format!("{dc:<4} via {domain}"),
@@ -204,7 +204,7 @@ async fn run_probe(cfg: Arc<Settings>, tls: Arc<TlsConfigs>, kind: Kind) -> Resu
     let work = async {
         match &kind {
             Kind::Direct { dc, ip, fronted } => {
-                let domain = ws_domains(*dc, false)[0].clone();
+                let domain = ws_domains(*dc)[0].clone();
                 let addr = SocketAddr::new((*ip).into(), cfg.gateway_port);
                 let mut o = ConnectOpts::new(Target::Addr(addr), domain, WS_PATH, PROBE_TIMEOUT);
                 o.upstream = cfg.upstream_socks5.clone();

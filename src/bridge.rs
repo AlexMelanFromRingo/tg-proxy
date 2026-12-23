@@ -9,15 +9,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cipher::StreamCipher;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tracing::info;
 
 use crate::client::{ClientReader, ClientWriter};
 use crate::crypto::{Aes256Ctr, DownCrypto, MsgSplitter, UpCrypto};
+use crate::http_transport::HttpRewriter;
 use crate::stats::{human_bytes, Stats};
-use crate::websocket::{WsConn, WsMsg};
+use crate::websocket::{BoxIo, WsConn, WsMsg};
 
 const RECV_BUF: usize = 65536;
 
@@ -209,15 +210,45 @@ pub async fn bridge_ws(
 
 /// Client ⇄ raw TCP (fallback route).
 pub async fn bridge_tcp(
-    mut client_r: ClientReader,
-    mut client_w: ClientWriter,
+    client_r: ClientReader,
+    client_w: ClientWriter,
     remote: TcpStream,
-    mut up: UpPath,
-    mut down: Option<DownCrypto>,
+    up: UpPath,
+    down: Option<DownCrypto>,
     info: SessionInfo,
 ) {
+    bridge_stream(client_r, client_w, remote.into_split(), StreamUp::Path(up), down, info, "TCP").await;
+}
+
+/// Client ⇄ the web gateway's HTTP transport.
+pub async fn bridge_http(
+    client_r: ClientReader,
+    client_w: ClientWriter,
+    remote: BoxIo,
+    rewriter: HttpRewriter,
+    info: SessionInfo,
+) {
+    bridge_stream(client_r, client_w, tokio::io::split(remote), StreamUp::Http(rewriter), None, info, "HTTP").await;
+}
+
+enum StreamUp {
+    Path(UpPath),
+    Http(HttpRewriter),
+}
+
+async fn bridge_stream<R, W>(
+    mut client_r: ClientReader,
+    mut client_w: ClientWriter,
+    (mut remote_r, mut remote_w): (R, W),
+    mut up: StreamUp,
+    mut down: Option<DownCrypto>,
+    info: SessionInfo,
+    kind: &str,
+) where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let start = Instant::now();
-    let (mut remote_r, mut remote_w) = remote.into_split();
     let up_bytes = Arc::new(AtomicU64::new(0));
     let down_bytes = Arc::new(AtomicU64::new(0));
     let activity = Arc::new(AtomicU64::new(0));
@@ -238,11 +269,21 @@ pub async fn bridge_tcp(
                 up_bytes.fetch_add(n as u64, Relaxed);
                 touch(&activity, start);
                 stats.bytes_up.fetch_add(n as u64, Relaxed);
-                if let UpPath::Reencrypt(c) = &mut up {
-                    c.decrypt_client(&mut buf[..n]);
-                    c.encrypt_upstream(&mut buf[..n]);
-                }
-                if let Err(e) = remote_w.write_all(&buf[..n]).await {
+                let sent = match &mut up {
+                    StreamUp::Path(path) => {
+                        if let UpPath::Reencrypt(c) = path {
+                            c.decrypt_client(&mut buf[..n]);
+                            c.encrypt_upstream(&mut buf[..n]);
+                        }
+                        remote_w.write_all(&buf[..n]).await
+                    }
+                    StreamUp::Http(rewriter) => match rewriter.push(&buf[..n]) {
+                        Ok(out) => remote_w.write_all(&out).await,
+                        Err(e) => return format!("client request: {e}"),
+                    },
+                };
+                // (TLS may hold back what the socket did not take at once.)
+                if let Err(e) = sent.and(remote_w.flush().await) {
                     return io_reason("upstream write", &e);
                 }
             }
@@ -285,5 +326,5 @@ pub async fn bridge_tcp(
             format!("idle for {}s", info.idle_timeout.as_secs())
         }
     };
-    finish_log(&info, "TCP", &reason, up_bytes.load(Relaxed), down_bytes.load(Relaxed), start);
+    finish_log(&info, kind, &reason, up_bytes.load(Relaxed), down_bytes.load(Relaxed), start);
 }

@@ -3,6 +3,30 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.3.0] — 2026-12-23
+
+The three fixes and the idea of serving the HTTP transport come from
+[nepogromik's fork](https://github.com/nepogromik/tg-proxy); every one was re-checked
+against the live Telegram servers, and the HTTP transport is implemented differently.
+
+### Added
+- **Telegram's HTTP transport** (`POST /api` on port 80, used by Telegram Desktop next to TCP)
+  now works in SOCKS5 mode instead of being refused. Requests go to the HTTP endpoint of
+  Telegram's own web gateway over TLS (with SNI fronting if needed), so long polls and error
+  codes behave as they do on a real datacenter. Datacenters without a direct route get plain TCP.
+- `http=` in the statistics line: connections that used this transport.
+
+### Fixed
+- **Media connections could hang while creating a permanent auth key.** The `kwsN-1` gateway
+  goes silent right before the last step of the key exchange; media now goes to `kwsN` first,
+  which serves both kinds of connection.
+- **Android clients in SOCKS5 mode could be sent to Telegram's test environment.** They leave
+  random bytes in place of the DC index, and two thirds of the values look like a test DC.
+- More datacenter addresses are recognised, media-only ones included; `149.154.166.121`
+  belongs to DC2, not DC4.
+- Ordinary HTTP requests to Telegram's websites through the SOCKS5 port are passed through
+  instead of being dropped, and TLS connections to them no longer log a warning.
+
 ## [1.2.0] — 2026-10-03
 
 ### Added

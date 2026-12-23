@@ -23,10 +23,10 @@ use tracing::{debug, info, warn};
 
 use crate::balancer::Balancer;
 use crate::config::Settings;
-use crate::ip_map::{dc_default_ip, ws_domains};
+use crate::ip_map::{dc_default_ip, http_domain, ws_domains};
 use crate::pool::{connect_named, CfWorkerPool, DirectConnector, WsPool, WS_PATH, WS_PATH_TEST};
 use crate::stats::Stats;
-use crate::websocket::{build_tls_configs, tune_socket, Target, TlsConfigs, WsConn};
+use crate::websocket::{build_tls_configs, tune_socket, BoxIo, Target, TlsConfigs, WsConn};
 
 /// After a *timeout* to a gateway IP, skip direct attempts for this long (if a
 /// Cloudflare route can take over). A timeout is the signature of an IP block.
@@ -81,6 +81,14 @@ pub enum Route {
         /// transport packet per frame. (A Worker is a raw TCP pipe: no framing.)
         framed: bool,
     },
+    Tcp(TcpStream),
+}
+
+/// Where a client's HTTP-transport requests go.
+pub enum HttpRoute {
+    /// The web gateway: requests must be redirected to `host`.
+    Gateway { io: BoxIo, host: &'static str },
+    /// The address the client asked for: requests travel unchanged.
     Tcp(TcpStream),
 }
 
@@ -202,6 +210,28 @@ impl Router {
         self.fallback(req, key).await
     }
 
+    /// Open a route for Telegram's HTTP transport: the web gateway if this DC has one,
+    /// else plain TCP. (Workers and Cloudflare domains relay only the WebSocket one.)
+    pub async fn connect_http(&self, req: &Request<'_>) -> Option<HttpRoute> {
+        let key = DcKey { dc: req.dc, media: req.media, test: req.test };
+        let gateway = if req.test { None } else { self.cfg.dc_ip(req.dc).zip(http_domain(req.dc)) };
+        if let Some((target, host)) = gateway {
+            let cooling =
+                self.state.lock().unwrap().ip_fail_until.get(&target).is_some_and(|until| Instant::now() < *until);
+            if !cooling {
+                info!("[{}] {} -> https://{} via {}", req.label, key, host, target);
+                match self.connector.connect_tls(target, host, self.cfg.connect_timeout).await {
+                    Ok(io) => return Some(HttpRoute::Gateway { io, host }),
+                    Err(e) => {
+                        self.stats.ws_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        warn!("[{}] {} HTTPS connect failed: {}", req.label, key, e);
+                    }
+                }
+            }
+        }
+        self.raw_tcp(req, key, req.orig_dst?).await.map(HttpRoute::Tcp)
+    }
+
     fn note_direct_ok(&self, key: DcKey, target: Ipv4Addr) {
         let mut s = self.state.lock().unwrap();
         s.ip_fail_until.remove(&target);
@@ -227,7 +257,7 @@ impl Router {
         let mut any_redirect = false;
         let mut all_redirects = true;
         let mut timed_out = false;
-        for domain in ws_domains(req.dc, req.media) {
+        for domain in ws_domains(req.dc) {
             info!("[{}] {} -> wss://{}{} via {}", req.label, key, domain, path, target);
             match self.connector.connect(target, &domain, path, timeout).await {
                 Ok(c) => return Some(c),
@@ -291,21 +321,28 @@ impl Router {
                 return Some(Route::Ws { conn, kind: RouteKind::CfProxy, framed: true });
             }
         }
-        if let Some((ip, port)) = dst {
-            info!("[{}] {} -> TCP fallback to {}:{}", req.label, key, ip, port);
-            let target = Target::Addr(SocketAddr::new(ip.into(), port));
-            let up = self.cfg.upstream_socks5.as_deref();
-            match tokio::time::timeout(FALLBACK_TIMEOUT, crate::upstream::connect(&target, up)).await {
-                Ok(Ok(s)) => {
-                    tune_socket(&s, self.cfg.buffer_size);
-                    self.stats.tcp_fallback.fetch_add(1, Relaxed);
-                    return Some(Route::Tcp(s));
-                }
-                Ok(Err(e)) => warn!("[{}] TCP fallback to {}:{} failed: {}", req.label, ip, port, e),
-                Err(_) => warn!("[{}] TCP fallback to {}:{} timed out", req.label, ip, port),
+        if let Some(dst) = dst {
+            if let Some(s) = self.raw_tcp(req, key, dst).await {
+                return Some(Route::Tcp(s));
             }
         }
         warn!("[{}] {} no route available", req.label, key);
+        None
+    }
+
+    async fn raw_tcp(&self, req: &Request<'_>, key: DcKey, (ip, port): (Ipv4Addr, u16)) -> Option<TcpStream> {
+        info!("[{}] {} -> TCP fallback to {}:{}", req.label, key, ip, port);
+        let target = Target::Addr(SocketAddr::new(ip.into(), port));
+        let up = self.cfg.upstream_socks5.as_deref();
+        match tokio::time::timeout(FALLBACK_TIMEOUT, crate::upstream::connect(&target, up)).await {
+            Ok(Ok(s)) => {
+                tune_socket(&s, self.cfg.buffer_size);
+                self.stats.tcp_fallback.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Some(s);
+            }
+            Ok(Err(e)) => warn!("[{}] TCP fallback to {}:{} failed: {}", req.label, ip, port, e),
+            Err(_) => warn!("[{}] TCP fallback to {}:{} timed out", req.label, ip, port),
+        }
         None
     }
 
